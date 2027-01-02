@@ -1,0 +1,104 @@
+name: Diagnose Orphan Commit & Lineage
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Repository to inspect (owner/repo)"
+        required: true
+        type: string
+      commit_sha:
+        description: "Full 40-character commit SHA to diagnose"
+        required: true
+        default: "d4412896c1c91b04183ebd950fef165a87e79cdb"
+        type: string
+      max_forks:
+        description: "Max number of active forks to scan for descendant commits"
+        required: false
+        default: "30"
+        type: string
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_REPO: ${{ inputs.target_repo }}
+      COMMIT_SHA: ${{ inputs.commit_sha }}
+      MAX_FORKS: ${{ inputs.max_forks }}
+
+    steps:
+      - name: Initialize bare diagnostic repo
+        run: |
+          git init --bare repo.git
+          cd repo.git
+          git remote add origin "https://github.com{TARGET_REPO}.git"
+
+      - name: Fetch orphan commit & inspect metadata
+        run: |
+          cd repo.git
+          echo "=== Fetching target commit ${COMMIT_SHA} ==="
+          git fetch --depth=50 origin "${COMMIT_SHA}"
+
+          echo ""
+          echo "=== Commit Details & Parent Chain ==="
+          git show --stat --format=fuller "${COMMIT_SHA}"
+
+          echo ""
+          echo "=== Recent Ancestors (up to 15 parents) ==="
+          git log --oneline --graph -n 15 "${COMMIT_SHA}"
+
+      - name: Check upstream branches, tags, and PR refs
+        run: |
+          cd repo.git
+          echo "=== Fetching all upstream heads, tags, and PR refs ==="
+          git fetch origin '+refs/heads/*:refs/remotes/origin/heads/*' || true
+          git fetch origin '+refs/tags/*:refs/tags/*' || true
+          git fetch origin '+refs/pull/*/head:refs/remotes/origin/pr/*' || true
+
+          echo ""
+          echo "=== Upstream Branches/PRs Containing ${COMMIT_SHA} ==="
+          git branch -a --contains "${COMMIT_SHA}" || echo "None in upstream refs"
+
+          echo ""
+          echo "=== Tags Containing ${COMMIT_SHA} ==="
+          git tag --contains "${COMMIT_SHA}" || echo "None in upstream tags"
+
+      - name: Check GitHub API for associated PRs & network events
+        run: |
+          echo "=== Associated Pull Requests ==="
+          gh api "repos/${TARGET_REPO}/commits/${COMMIT_SHA}/pulls" \
+            --jq '.[] | {number, title, state, html_url, head_ref: .head.ref, head_repo: .head.repo.full_name}' \
+            || echo "No associated PRs returned"
+
+          echo ""
+          echo "=== Recent Network PushEvents (checking for dangling SHAs) ==="
+          gh api "networks/${TARGET_REPO}/events?per_page=100" \
+            --jq '[.[] | select(.type=="PushEvent") | {created_at, actor: .actor.login, ref: .payload.ref, head: .payload.head, commits: [.payload.commits[]?.sha]}]' \
+            || echo "No network events returned"
+
+      - name: Scan public forks for owning branch and newer descendants
+        run: |
+          cd repo.git
+          echo "=== Fetching top ${MAX_FORKS} recently pushed forks ==="
+          FORKS=$(gh api "repos/${TARGET_REPO}/forks?sort=pushed&per_page=${MAX_FORKS}" --jq '.[].full_name')
+
+          if [ -z "$FORKS" ]; then
+            echo "No public forks found."
+            exit 0
+          fi
+
+          for FORK in $FORKS; do
+            SAFE_NAME=$(echo "$FORK" | tr '/' '_')
+            echo "Checking fork: $FORK"
+            git remote add "$SAFE_NAME" "https://github.com{FORK}.git"
+            git fetch --quiet "$SAFE_NAME" '+refs/heads/*:refs/remotes/'"$SAFE_NAME"'/*' || true
+          done
+
+          echo ""
+          echo "=== Fork Branches Containing ${COMMIT_SHA} ==="
+          git branch -r --contains "${COMMIT_SHA}" || echo "No active fork branch currently contains this commit"
+
+          echo ""
+          echo "=== Newer Descendant Commits in Same Lineage ==="
+          git log --all --oneline --graph --ancestry-path "${COMMIT_SHA}.." || echo "No descendant commits found across scanned forks"
